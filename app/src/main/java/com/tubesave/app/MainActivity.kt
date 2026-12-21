@@ -32,6 +32,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private var currentMeta: VideoMeta? = null
     private var activeExtractorArgs: String? = null
+    private var activeClientLabel: String = "default"
+    private var ytDlpVersion: String = "-"
     private var isDownloading = false
     private var activeTaskId: String? = null
     @Volatile
@@ -79,6 +81,8 @@ class MainActivity : AppCompatActivity() {
         handleShareIntent(intent)
     }
 
+    private fun hasCookies(): Boolean = cookiesFile.exists() && cookiesFile.length() > 0L
+
     private fun initEngine() {
         lifecycleScope.launch {
             try {
@@ -86,7 +90,8 @@ class MainActivity : AppCompatActivity() {
                     EngineManager.ensureInit(applicationContext)
                     YoutubeDL.getInstance().version(applicationContext)
                 }
-                binding.tvEngineStatus.text = "Engine siap • yt-dlp ${ver ?: "-"}"
+                ytDlpVersion = ver ?: "-"
+                binding.tvEngineStatus.text = "Engine siap • yt-dlp $ytDlpVersion"
             } catch (e: Exception) {
                 showError("Gagal menyiapkan engine:\n${e.message}")
                 binding.tvEngineStatus.text = "Gagal menyiapkan engine"
@@ -102,27 +107,37 @@ class MainActivity : AppCompatActivity() {
         hideError()
         binding.progressFetch.visibility = View.VISIBLE
         binding.btnUpdateYtdlp.isEnabled = false
-        binding.tvEngineStatus.text = "Mengupdate yt-dlp..."
+        binding.tvEngineStatus.text = "Mengupdate yt-dlp (nightly)..."
 
         lifecycleScope.launch {
             try {
-                val result = withContext(Dispatchers.IO) {
+                val (statusName, ver, channelName) = withContext(Dispatchers.IO) {
                     EngineManager.ensureInit(applicationContext)
-                    val status = YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
-                    val ver = YoutubeDL.getInstance().version(applicationContext)
-                    status?.name to ver
+                    val (status, usedChannel) = try {
+                        YoutubeDL.getInstance().updateYoutubeDL(
+                            applicationContext,
+                            YoutubeDL.UpdateChannel.NIGHTLY
+                        ) to "nightly"
+                    } catch (_: Exception) {
+                        YoutubeDL.getInstance().updateYoutubeDL(
+                            applicationContext,
+                            YoutubeDL.UpdateChannel.STABLE
+                        ) to "stable"
+                    }
+                    val v = YoutubeDL.getInstance().version(applicationContext)
+                    Triple(status?.name, v, usedChannel)
                 }
-                val (statusName, ver) = result
+                ytDlpVersion = ver ?: "-"
                 val label = when (statusName) {
-                    "DONE" -> "yt-dlp berhasil diupdate"
-                    "ALREADY_UP_TO_DATE" -> "yt-dlp sudah versi terbaru"
-                    else -> "Status update: ${statusName ?: "OK"}"
+                    "DONE" -> "yt-dlp berhasil diupdate ($channelName)"
+                    "ALREADY_UP_TO_DATE" -> "yt-dlp sudah terbaru ($channelName)"
+                    else -> "Status update ($channelName): ${statusName ?: "OK"}"
                 }
-                binding.tvEngineStatus.text = "$label • ${ver ?: "-"}"
-                showInfo(label)
+                binding.tvEngineStatus.text = "Engine siap • yt-dlp $ytDlpVersion"
+                showInfo("$label\nVersi aktif: $ytDlpVersion")
             } catch (e: Exception) {
-                binding.tvEngineStatus.text = "Update yt-dlp gagal"
-                showError("Update yt-dlp gagal:\n${e.message}")
+                binding.tvEngineStatus.text = "Update gagal • yt-dlp $ytDlpVersion"
+                showError("Update yt-dlp gagal (versi saat ini: $ytDlpVersion):\n${e.message}")
             } finally {
                 binding.progressFetch.visibility = View.GONE
                 binding.btnUpdateYtdlp.isEnabled = true
@@ -155,8 +170,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateCookiesUi() {
-        val active = cookiesFile.exists() && cookiesFile.length() > 0L
-        if (active) {
+        if (hasCookies()) {
             binding.tvCookiesStatus.text = "Cookies: aktif (${cookiesFile.length()} byte)"
             binding.btnClearCookies.visibility = View.VISIBLE
         } else {
@@ -248,7 +262,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun YoutubeDLRequest.applyCommonOptions(extractorArgs: String? = null) {
         addOption("--no-playlist")
-        if (cookiesFile.exists() && cookiesFile.length() > 0L) {
+        if (hasCookies()) {
             addOption("--cookies", cookiesFile.absolutePath)
         }
         if (!extractorArgs.isNullOrBlank()) {
@@ -256,51 +270,87 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildClientProfiles(cookiesActive: Boolean): List<Pair<String, String?>> {
+        return if (cookiesActive) {
+            listOf(
+                "default" to null,
+                "tv_embedded" to "youtube:player_client=tv_embedded,tv",
+                "tv" to "youtube:player_client=tv",
+                "mweb" to "youtube:player_client=mweb",
+                "web" to "youtube:player_client=web"
+            )
+        } else {
+            listOf(
+                "default" to null,
+                "android_vr" to "youtube:player_client=android_vr",
+                "android" to "youtube:player_client=android",
+                "ios" to "youtube:player_client=ios",
+                "tv" to "youtube:player_client=tv"
+            )
+        }
+    }
+
+    private fun shouldStopFallback(message: String): Boolean {
+        return message.contains("Video unavailable", ignoreCase = true) ||
+            message.contains("This video is private", ignoreCase = true) ||
+            message.contains("Unable to resolve host", ignoreCase = true) ||
+            message.contains("Name or service not known", ignoreCase = true)
+    }
+
     private fun fetchMetadata(url: String) {
         hideError()
         activeExtractorArgs = null
+        activeClientLabel = "default"
         binding.progressFetch.visibility = View.VISIBLE
         binding.cardPreview.visibility = View.GONE
         binding.btnFetch.isEnabled = false
 
         lifecycleScope.launch {
             try {
-                val (meta, usedArgs) = withContext(Dispatchers.IO) {
+                val (meta, usedArgs, usedLabel) = withContext(Dispatchers.IO) {
                     EngineManager.ensureInit(applicationContext)
-                    val fallbackArgs = "youtube:player_client=tv,web_safari,mweb"
-                    var chosenArgs: String? = null
+                    val ver = YoutubeDL.getInstance().version(applicationContext)
+                    if (!ver.isNullOrBlank()) ytDlpVersion = ver
 
-                    val info = try {
-                        val req = YoutubeDLRequest(url).apply {
-                            applyCommonOptions(null)
-                        }
-                        YoutubeDL.getInstance().getInfo(req)
-                    } catch (firstError: Exception) {
-                        val msg = firstError.message.orEmpty()
-                        if (msg.contains("Precondition check failed", ignoreCase = true) ||
-                            msg.contains("Sign in to confirm", ignoreCase = true) ||
-                            msg.contains("Requested format", ignoreCase = true)
-                        ) {
-                            chosenArgs = fallbackArgs
-                            val fallbackReq = YoutubeDLRequest(url).apply {
-                                applyCommonOptions(fallbackArgs)
+                    val cookiesActive = hasCookies()
+                    val profiles = buildClientProfiles(cookiesActive)
+                    val errors = mutableListOf<String>()
+
+                    for ((label, args) in profiles) {
+                        try {
+                            val req = YoutubeDLRequest(url).apply {
+                                applyCommonOptions(args)
                             }
-                            YoutubeDL.getInstance().getInfo(fallbackReq)
-                        } else {
-                            throw firstError
+                            val info = YoutubeDL.getInstance().getInfo(req)
+                            val videoMeta = VideoMeta(
+                                url = url,
+                                title = info.title.orEmpty().ifBlank { "Tanpa Judul" },
+                                channel = info.uploader.orEmpty().ifBlank { "Channel tidak diketahui" },
+                                durationSec = info.duration.toLong(),
+                                thumbnailUrl = info.thumbnail
+                            )
+                            return@withContext Triple(videoMeta, args, label)
+                        } catch (e: Exception) {
+                            val msg = e.message.orEmpty().trim()
+                            val shortLine = msg.lineSequence()
+                                .lastOrNull { it.isNotBlank() }
+                                ?.take(180)
+                                ?: e.javaClass.simpleName
+                            errors.add("[$label] $shortLine")
+                            if (shouldStopFallback(msg)) {
+                                break
+                            }
                         }
                     }
 
-                    VideoMeta(
-                        url = url,
-                        title = info.title.orEmpty().ifBlank { "Tanpa Judul" },
-                        channel = info.uploader.orEmpty().ifBlank { "Channel tidak diketahui" },
-                        durationSec = info.duration.toLong(),
-                        thumbnailUrl = info.thumbnail
-                    ) to chosenArgs
+                    val header = "yt-dlp: $ytDlpVersion | cookies: ${if (cookiesActive) "aktif" else "tidak"}"
+                    throw IllegalStateException("$header\n${errors.joinToString("\n")}")
                 }
+
                 currentMeta = meta
                 activeExtractorArgs = usedArgs
+                activeClientLabel = usedLabel
+                binding.tvEngineStatus.text = "Engine siap • yt-dlp $ytDlpVersion • $activeClientLabel"
                 binding.tvVideoTitle.text = meta.title
                 binding.tvChannel.text = meta.channel
                 binding.tvDuration.text = YouTubeUrlParser.formatDuration(meta.durationSec)
@@ -309,6 +359,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 binding.cardPreview.visibility = View.VISIBLE
             } catch (e: Exception) {
+                binding.tvEngineStatus.text = "Engine siap • yt-dlp $ytDlpVersion"
                 showError("Gagal membaca metadata:\n${e.message}")
             } finally {
                 binding.progressFetch.visibility = View.GONE
@@ -481,7 +532,7 @@ class MainActivity : AppCompatActivity() {
                     showInfo("Unduhan dibatalkan")
                 } else {
                     binding.tvDownloadStatus.text = "Unduhan gagal"
-                    showError("Unduhan gagal:\n${e.message}")
+                    showError("Unduhan gagal (yt-dlp: $ytDlpVersion | client: $activeClientLabel):\n${e.message}")
                 }
                 binding.btnCancelDownload.isEnabled = false
             } finally {
