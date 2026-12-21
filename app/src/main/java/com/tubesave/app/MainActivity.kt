@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private var lastHandledEventId: Long = 0L
     private var askedNotifPermission = false
     private var selectedTabId: Int = R.id.nav_download
+    private var historyFilterType: MediaType = MediaType.VIDEO
 
     private val cookiesFile: File by lazy { File(filesDir, "cookies.txt") }
 
@@ -131,14 +132,32 @@ class MainActivity : AppCompatActivity() {
         )
         binding.rvHistory.layoutManager = LinearLayoutManager(this)
         binding.rvHistory.adapter = historyAdapter
+
+        binding.toggleHistoryFilter.check(R.id.btnFilterVideo)
+        binding.toggleHistoryFilter.addOnButtonCheckedListener { _, buttonId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            historyFilterType = if (buttonId == R.id.btnFilterAudio) {
+                MediaType.AUDIO
+            } else {
+                MediaType.VIDEO
+            }
+            refreshHistory()
+        }
+
         refreshHistory()
     }
 
     private fun refreshHistory() {
-        val items = HistoryStore.load(this)
-        historyAdapter.submitList(items)
-        binding.tvHistoryEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
-        binding.btnClearHistory.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        val allItems = HistoryStore.load(this)
+        val filtered = allItems.filter { it.mediaType == historyFilterType.name }
+        historyAdapter.submitList(filtered)
+        binding.tvHistoryEmpty.text = if (historyFilterType == MediaType.VIDEO) {
+            "Belum ada riwayat Video"
+        } else {
+            "Belum ada riwayat MP3 / Audio"
+        }
+        binding.tvHistoryEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+        binding.btnClearHistory.visibility = if (allItems.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private fun playHistoryItem(item: HistoryItem) {
