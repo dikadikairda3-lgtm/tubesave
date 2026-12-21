@@ -1,6 +1,7 @@
 package com.tubesave.app
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -9,13 +10,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
-import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import coil.load
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.color.MaterialColors
 import com.tubesave.app.databinding.ActivityMainBinding
 import com.tubesave.app.databinding.BottomSheetQualityBinding
 import com.yausername.youtubedl_android.YoutubeDL
@@ -36,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var cancelRequested = false
     private var pendingDownload: Pair<VideoMeta, DownloadOption>? = null
+    private var lastMessageText: String = ""
 
     private val speedRegex = Regex("""at\s+([^\s]+/s)""")
     private val cookiesFile: File by lazy { File(filesDir, "cookies.txt") }
@@ -48,7 +50,7 @@ class MainActivity : AppCompatActivity() {
         if (granted && pending != null) {
             startDownload(pending.first, pending.second)
         } else if (!granted) {
-            toast("Izin penyimpanan diperlukan di Android 9 ke bawah")
+            showError("Izin penyimpanan diperlukan di Android 9 ke bawah")
         }
     }
 
@@ -94,7 +96,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateYoutubeDl() {
         if (isDownloading) {
-            toast("Tunggu unduhan aktif selesai dulu")
+            showError("Tunggu unduhan aktif selesai dulu")
             return
         }
         hideError()
@@ -117,7 +119,7 @@ class MainActivity : AppCompatActivity() {
                     else -> "Status update: ${statusName ?: "OK"}"
                 }
                 binding.tvEngineStatus.text = "$label • ${ver ?: "-"}"
-                toast(label)
+                showInfo(label)
             } catch (e: Exception) {
                 binding.tvEngineStatus.text = "Update yt-dlp gagal"
                 showError("Update yt-dlp gagal:\n${e.message}")
@@ -141,9 +143,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (size <= 0L) {
                     cookiesFile.delete()
-                    toast("File cookies kosong")
+                    showError("File cookies kosong")
                 } else {
-                    toast("Cookies berhasil diimpor")
+                    showInfo("Cookies berhasil diimpor ($size byte)")
                 }
                 updateCookiesUi()
             } catch (e: Exception) {
@@ -175,14 +177,14 @@ class MainActivity : AppCompatActivity() {
         binding.btnClearCookies.setOnClickListener {
             cookiesFile.delete()
             updateCookiesUi()
-            toast("Cookies dihapus")
+            showInfo("Cookies dihapus")
         }
 
         binding.btnPaste.setOnClickListener {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clipText = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
             if (clipText.isNullOrBlank()) {
-                toast("Clipboard kosong")
+                showError("Clipboard kosong")
                 return@setOnClickListener
             }
             val extracted = YouTubeUrlParser.extract(clipText)
@@ -191,7 +193,7 @@ class MainActivity : AppCompatActivity() {
                 fetchMetadata(extracted)
             } else {
                 binding.etUrl.setText(clipText.trim())
-                toast("Tautan bukan dari YouTube")
+                showError("Tautan bukan dari YouTube")
             }
         }
 
@@ -199,7 +201,7 @@ class MainActivity : AppCompatActivity() {
             val raw = binding.etUrl.text?.toString().orEmpty()
             val extracted = YouTubeUrlParser.extract(raw)
             if (extracted == null || !YouTubeUrlParser.isValidYouTubeUrl(extracted)) {
-                toast("Masukkan tautan YouTube / Shorts / Music yang valid")
+                showError("Masukkan tautan YouTube / Shorts / Music yang valid")
                 return@setOnClickListener
             }
             binding.etUrl.setText(extracted)
@@ -208,7 +210,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnChooseQuality.setOnClickListener {
             if (isDownloading) {
-                toast("Tunggu unduhan aktif selesai atau batalkan dulu")
+                showError("Tunggu unduhan aktif selesai atau batalkan dulu")
                 return@setOnClickListener
             }
             val meta = currentMeta ?: return@setOnClickListener
@@ -217,6 +219,18 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnCancelDownload.setOnClickListener {
             cancelDownload()
+        }
+
+        binding.btnCopyError.setOnClickListener {
+            if (lastMessageText.isNotBlank()) {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("TubeSave", lastMessageText))
+                binding.btnCopyError.text = "Disalin"
+            }
+        }
+
+        binding.btnCloseError.setOnClickListener {
+            hideError()
         }
     }
 
@@ -228,7 +242,7 @@ class MainActivity : AppCompatActivity() {
             binding.etUrl.setText(extracted)
             fetchMetadata(extracted)
         } else if (!sharedText.isNullOrBlank()) {
-            toast("TubeSave hanya mendukung tautan YouTube")
+            showError("TubeSave hanya mendukung tautan YouTube")
         }
     }
 
@@ -459,11 +473,12 @@ class MainActivity : AppCompatActivity() {
                 binding.progressDownload.progress = 100
                 binding.tvDownloadStatus.text = "Selesai • Tersimpan di $savedFolder"
                 binding.btnCancelDownload.isEnabled = false
-                toast("Tersimpan di $savedFolder")
+                showInfo("Tersimpan di $savedFolder")
             } catch (e: Exception) {
                 binding.progressDownload.isIndeterminate = false
                 if (cancelRequested || e.javaClass.simpleName.contains("Canceled", ignoreCase = true)) {
                     binding.tvDownloadStatus.text = "Unduhan dibatalkan"
+                    showInfo("Unduhan dibatalkan")
                 } else {
                     binding.tvDownloadStatus.text = "Unduhan gagal"
                     showError("Unduhan gagal:\n${e.message}")
@@ -491,15 +506,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showError(text: String) {
+        showBottomMessage(label = "Error", text = text, isError = true)
+    }
+
+    private fun showInfo(text: String) {
+        showBottomMessage(label = "Info", text = text, isError = false)
+    }
+
+    private fun showBottomMessage(label: String, text: String, isError: Boolean) {
+        lastMessageText = text
+        val bgAttr = if (isError) {
+            com.google.android.material.R.attr.colorErrorContainer
+        } else {
+            com.google.android.material.R.attr.colorSecondaryContainer
+        }
+        val fgAttr = if (isError) {
+            com.google.android.material.R.attr.colorOnErrorContainer
+        } else {
+            com.google.android.material.R.attr.colorOnSecondaryContainer
+        }
+        val bgColor = MaterialColors.getColor(binding.cardBottomError, bgAttr)
+        val fgColor = MaterialColors.getColor(binding.cardBottomError, fgAttr)
+
+        binding.cardBottomError.setCardBackgroundColor(bgColor)
+        binding.tvErrorLabel.text = label
+        binding.tvErrorLabel.setTextColor(fgColor)
         binding.tvError.text = text
-        binding.cardError.visibility = View.VISIBLE
+        binding.tvError.setTextColor(fgColor)
+        binding.btnCopyError.text = "Salin"
+        binding.btnCopyError.setTextColor(fgColor)
+        binding.btnCopyError.visibility = if (isError) View.VISIBLE else View.GONE
+        binding.btnCloseError.setTextColor(fgColor)
+        binding.cardBottomError.visibility = View.VISIBLE
     }
 
     private fun hideError() {
-        binding.cardError.visibility = View.GONE
-    }
-
-    private fun toast(message: String) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        binding.cardBottomError.visibility = View.GONE
     }
 }
