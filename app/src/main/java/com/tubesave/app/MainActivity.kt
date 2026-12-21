@@ -31,6 +31,7 @@ class MainActivity : AppCompatActivity() {
     private var currentMeta: VideoMeta? = null
     private var isDownloading = false
     private var activeTaskId: String? = null
+    @Volatile
     private var cancelRequested = false
     private var pendingDownload: Pair<VideoMeta, DownloadOption>? = null
 
@@ -280,7 +281,6 @@ class MainActivity : AppCompatActivity() {
                     YoutubeDL.getInstance().execute(
                         request = request,
                         processId = taskId,
-                        redirectErrorStream = true,
                         callback = { progress, _, line ->
                             runOnUiThread {
                                 if (cancelRequested) return@runOnUiThread
