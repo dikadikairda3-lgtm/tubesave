@@ -16,10 +16,13 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,6 +72,9 @@ class DownloadService : Service() {
 
     @Volatile
     private var activeTaskId: String? = null
+
+    @Volatile
+    private var activeDownloadJob: Job? = null
 
     @Volatile
     private var cancelRequested = false
@@ -142,6 +148,84 @@ class DownloadService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun buildRetryProfiles(
+        initialArgs: String?,
+        cookiesActive: Boolean
+    ): List<Pair<String, String?>> {
+        val baseProfiles = if (cookiesActive) {
+            listOf(
+                "default" to null,
+                "tv_embedded" to "youtube:player_client=tv_embedded,tv",
+                "tv" to "youtube:player_client=tv",
+                "mweb" to "youtube:player_client=mweb",
+                "web" to "youtube:player_client=web"
+            )
+        } else {
+            listOf(
+                "default" to null,
+                "android_vr" to "youtube:player_client=android_vr",
+                "android" to "youtube:player_client=android",
+                "ios" to "youtube:player_client=ios",
+                "tv" to "youtube:player_client=tv"
+            )
+        }
+
+        val normalizedInitial = initialArgs?.takeIf { it.isNotBlank() }
+        val ordered = mutableListOf<Pair<String, String?>>()
+
+        val matched = baseProfiles.firstOrNull { it.second == normalizedInitial }
+        if (matched != null) {
+            ordered.add(matched)
+        } else {
+            ordered.add("custom" to normalizedInitial)
+        }
+
+        for (profile in baseProfiles) {
+            if (ordered.none { it.second == profile.second }) {
+                ordered.add(profile)
+            }
+        }
+
+        return ordered.take(MAX_ATTEMPTS)
+    }
+
+    private fun isPermanentError(message: String): Boolean {
+        val permanentMarkers = listOf(
+            "Video unavailable",
+            "This video is private",
+            "Private video",
+            "This video has been removed",
+            "Members-only content",
+            "Join this channel to get access",
+            "Sign in to confirm",
+            "No space left on device",
+            "ENOSPC"
+        )
+        return permanentMarkers.any { message.contains(it, ignoreCase = true) }
+    }
+
+    private fun updateRunningStatus(
+        notifTitle: String,
+        title: String,
+        label: String,
+        progress: Int,
+        indeterminate: Boolean,
+        statusText: String
+    ) {
+        _state.value = DownloadState.Running(
+            title = title,
+            label = label,
+            progress = progress,
+            indeterminate = indeterminate,
+            statusText = statusText
+        )
+        lastNotifUpdateMs = System.currentTimeMillis()
+        notificationManager.notify(
+            NOTIF_PROGRESS_ID,
+            buildProgressNotification(notifTitle, statusText, progress, indeterminate)
+        )
+    }
+
     private fun runDownload(
         url: String,
         title: String,
@@ -153,13 +237,13 @@ class DownloadService : Service() {
         extractorArgs: String?
     ) {
         val taskId = UUID.randomUUID().toString()
-        val tempDir = File(cacheDir, "ts_dl/$taskId").apply { mkdirs() }
+        val tempDir = File(cacheDir, "ts_dl/$taskId")
         val cookiesFile = File(filesDir, "cookies.txt")
         val notifTitle = "$label • $title"
 
         isDownloading = true
         cancelRequested = false
-        activeTaskId = taskId
+        activeTaskId = null
         lastNotifUpdateMs = 0L
 
         _state.value = DownloadState.Running(
@@ -172,90 +256,178 @@ class DownloadService : Service() {
 
         acquireWakeLock()
 
-        serviceScope.launch {
+        activeDownloadJob = serviceScope.launch {
             var usedVersion = "-"
+            var usedClientLabel = "default"
+            val cookiesActive = cookiesFile.exists() && cookiesFile.length() > 0L
+
             try {
                 EngineManager.ensureInit(applicationContext)
                 usedVersion = YoutubeDL.getInstance().version(applicationContext) ?: "-"
 
                 if (cancelRequested) {
-                    throw InterruptedException("Canceled")
+                    throw CancellationException("Canceled")
                 }
 
-                val request = YoutubeDLRequest(url).apply {
-                    addOption("--no-playlist")
-                    if (cookiesFile.exists() && cookiesFile.length() > 0L) {
-                        addOption("--cookies", cookiesFile.absolutePath)
-                    }
-                    if (!extractorArgs.isNullOrBlank()) {
-                        addOption("--extractor-args", extractorArgs)
-                    }
-                    addOption("--no-mtime")
-                    addOption("--newline")
-                    addOption("-o", "${tempDir.absolutePath}/output.%(ext)s")
-                    formatArgs.forEach { addOption(it) }
-                }
+                val profiles = buildRetryProfiles(extractorArgs, cookiesActive)
+                val attemptLogs = mutableListOf<String>()
+                var lastException: Exception? = null
+                var downloadedFile: File? = null
 
-                YoutubeDL.getInstance().execute(
-                    request = request,
-                    processId = taskId,
-                    callback = { progress, _, line ->
-                        if (cancelRequested) return@execute
-                        val now = System.currentTimeMillis()
-                        val isProcessing = line.contains("[ExtractAudio]") ||
-                            line.contains("[Merger]") ||
-                            line.contains("[Fixup")
+                for ((index, profile) in profiles.withIndex()) {
+                    if (cancelRequested) {
+                        throw CancellationException("Canceled")
+                    }
 
-                        if (isProcessing) {
-                            val statusText = "Memproses file dengan ffmpeg..."
-                            _state.value = DownloadState.Running(
-                                title = title,
-                                label = label,
-                                progress = 100,
-                                indeterminate = true,
-                                statusText = statusText
-                            )
-                            if (now - lastNotifUpdateMs >= 500L) {
-                                lastNotifUpdateMs = now
-                                notificationManager.notify(
-                                    NOTIF_PROGRESS_ID,
-                                    buildProgressNotification(notifTitle, statusText, 100, true)
-                                )
-                            }
-                        } else if (progress >= 0f) {
-                            val pct = progress.toInt().coerceIn(0, 100)
-                            val speed = speedRegex.find(line)?.groupValues?.get(1)
-                            val statusText = if (speed != null) "$pct% • $speed" else "$pct%"
-                            _state.value = DownloadState.Running(
-                                title = title,
-                                label = label,
-                                progress = pct,
-                                indeterminate = false,
-                                statusText = statusText
-                            )
-                            if (now - lastNotifUpdateMs >= 400L || pct == 100) {
-                                lastNotifUpdateMs = now
-                                notificationManager.notify(
-                                    NOTIF_PROGRESS_ID,
-                                    buildProgressNotification(notifTitle, statusText, pct, false)
-                                )
-                            }
+                    val attempt = index + 1
+                    val (clientLabel, clientArgs) = profile
+                    usedClientLabel = clientLabel
+                    val processId = "${taskId}_$attempt"
+                    activeTaskId = processId
+                    lastNotifUpdateMs = 0L
+
+                    if (attempt > 1) {
+                        val retryText = "Mencoba ulang ($attempt/${profiles.size} • $clientLabel)..."
+                        updateRunningStatus(
+                            notifTitle = notifTitle,
+                            title = title,
+                            label = label,
+                            progress = 0,
+                            indeterminate = true,
+                            statusText = retryText
+                        )
+                        delay(RETRY_DELAY_MS)
+                        if (cancelRequested) {
+                            throw CancellationException("Canceled")
                         }
                     }
-                )
 
-                if (cancelRequested) {
-                    throw InterruptedException("Canceled")
+                    if (tempDir.exists()) {
+                        tempDir.deleteRecursively()
+                    }
+                    tempDir.mkdirs()
+
+                    try {
+                        val request = YoutubeDLRequest(url).apply {
+                            addOption("--no-playlist")
+                            if (cookiesActive) {
+                                addOption("--cookies", cookiesFile.absolutePath)
+                            }
+                            if (!clientArgs.isNullOrBlank()) {
+                                addOption("--extractor-args", clientArgs)
+                            }
+                            addOption("--no-mtime")
+                            addOption("--newline")
+                            addOption("-o", "${tempDir.absolutePath}/output.%(ext)s")
+                            formatArgs.forEach { addOption(it) }
+                        }
+
+                        val attemptPrefix = if (attempt > 1) "[$attempt/${profiles.size}] " else ""
+
+                        YoutubeDL.getInstance().execute(
+                            request = request,
+                            processId = processId,
+                            callback = { progress, _, line ->
+                                if (cancelRequested) return@execute
+                                val now = System.currentTimeMillis()
+                                val isProcessing = line.contains("[ExtractAudio]") ||
+                                    line.contains("[Merger]") ||
+                                    line.contains("[Fixup")
+
+                                if (isProcessing) {
+                                    val statusText = "${attemptPrefix}Memproses file dengan ffmpeg..."
+                                    _state.value = DownloadState.Running(
+                                        title = title,
+                                        label = label,
+                                        progress = 100,
+                                        indeterminate = true,
+                                        statusText = statusText
+                                    )
+                                    if (now - lastNotifUpdateMs >= 500L) {
+                                        lastNotifUpdateMs = now
+                                        notificationManager.notify(
+                                            NOTIF_PROGRESS_ID,
+                                            buildProgressNotification(notifTitle, statusText, 100, true)
+                                        )
+                                    }
+                                } else if (progress >= 0f) {
+                                    val pct = progress.toInt().coerceIn(0, 100)
+                                    val speed = speedRegex.find(line)?.groupValues?.get(1)
+                                    val statusText = if (speed != null) {
+                                        "$attemptPrefix$pct% • $speed"
+                                    } else {
+                                        "$attemptPrefix$pct%"
+                                    }
+                                    _state.value = DownloadState.Running(
+                                        title = title,
+                                        label = label,
+                                        progress = pct,
+                                        indeterminate = false,
+                                        statusText = statusText
+                                    )
+                                    if (now - lastNotifUpdateMs >= 400L || pct == 100) {
+                                        lastNotifUpdateMs = now
+                                        notificationManager.notify(
+                                            NOTIF_PROGRESS_ID,
+                                            buildProgressNotification(notifTitle, statusText, pct, false)
+                                        )
+                                    }
+                                }
+                            }
+                        )
+
+                        if (cancelRequested) {
+                            throw CancellationException("Canceled")
+                        }
+
+                        val outputFile = tempDir.listFiles()
+                            ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                            ?.maxByOrNull { it.length() }
+                            ?: throw IllegalStateException("File hasil unduhan tidak ditemukan")
+
+                        downloadedFile = outputFile
+                        break
+                    } catch (e: Exception) {
+                        if (cancelRequested ||
+                            e is CancellationException ||
+                            e is InterruptedException ||
+                            e.javaClass.simpleName.contains("Canceled", ignoreCase = true)
+                        ) {
+                            throw CancellationException("Canceled")
+                        }
+
+                        lastException = e
+                        val msg = e.message.orEmpty().trim()
+                        val shortLine = msg.lineSequence()
+                            .lastOrNull { it.isNotBlank() }
+                            ?.take(160)
+                            ?: e.javaClass.simpleName
+                        attemptLogs.add("[$attempt/${profiles.size} • $clientLabel] $shortLine")
+
+                        if (isPermanentError(msg)) {
+                            break
+                        }
+                    }
                 }
 
-                val outputFile = tempDir.listFiles()
-                    ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
-                    ?.maxByOrNull { it.length() }
-                    ?: throw IllegalStateException("File hasil unduhan tidak ditemukan")
+                val finalFile = downloadedFile ?: run {
+                    val header = "yt-dlp: $usedVersion | cookies: ${if (cookiesActive) "aktif" else "tidak"}"
+                    val lastDetail = lastException?.message.orEmpty().trim()
+                    val combined = buildString {
+                        append(header)
+                        append("\n")
+                        append(attemptLogs.joinToString("\n"))
+                        if (lastDetail.isNotBlank()) {
+                            append("\n\nDetail terakhir:\n")
+                            append(lastDetail)
+                        }
+                    }
+                    throw IllegalStateException(combined)
+                }
 
                 val saved = MediaStoreSaver.save(
                     context = applicationContext,
-                    sourceFile = outputFile,
+                    sourceFile = finalFile,
                     displayTitle = title,
                     mediaType = mediaType
                 )
@@ -289,6 +461,7 @@ class DownloadService : Service() {
                 )
             } catch (e: Exception) {
                 val isCancelled = cancelRequested ||
+                    e is CancellationException ||
                     e is InterruptedException ||
                     e.javaClass.simpleName.contains("Canceled", ignoreCase = true)
 
@@ -299,7 +472,7 @@ class DownloadService : Service() {
                         label = label
                     )
                 } else {
-                    val err = "Unduhan gagal (yt-dlp: $usedVersion):\n${e.message}"
+                    val err = "Unduhan gagal (client terakhir: $usedClientLabel):\n${e.message}"
                     _state.value = DownloadState.Failed(
                         eventId = System.currentTimeMillis(),
                         title = title,
@@ -317,6 +490,7 @@ class DownloadService : Service() {
                 releaseWakeLock()
                 isDownloading = false
                 activeTaskId = null
+                activeDownloadJob = null
                 ServiceCompat.stopForeground(this@DownloadService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -324,8 +498,9 @@ class DownloadService : Service() {
     }
 
     private fun cancelActiveDownload() {
-        val id = activeTaskId ?: return
         cancelRequested = true
+        activeDownloadJob?.cancel()
+        val id = activeTaskId ?: return
         Thread {
             try {
                 YoutubeDL.getInstance().destroyProcessById(id)
@@ -464,6 +639,9 @@ class DownloadService : Service() {
         private const val CHANNEL_DONE_ID = "tubesave_download_done"
         private const val NOTIF_PROGRESS_ID = 1001
         private const val NOTIF_DONE_ID = 1002
+
+        private const val MAX_ATTEMPTS = 3
+        private const val RETRY_DELAY_MS = 2500L
 
         private const val ACTION_START = "com.tubesave.app.action.START_DOWNLOAD"
         private const val ACTION_CANCEL = "com.tubesave.app.action.CANCEL_DOWNLOAD"
