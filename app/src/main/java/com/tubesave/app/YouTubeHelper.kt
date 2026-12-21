@@ -279,9 +279,9 @@ object MediaStoreSaver {
                 ?: if (mediaType == MediaType.VIDEO) "video/mp4" else "audio/mpeg"
         }
         val folderLabel = if (mediaType == MediaType.VIDEO) {
-            "Movies/TubeSave"
+            "Movies/TubeSave/Video"
         } else {
-            "Music/TubeSave"
+            "Music/TubeSave/MP3"
         }
         val fileName = "${YouTubeUrlParser.sanitizeFileName(displayTitle)}.$ext"
 
@@ -293,9 +293,9 @@ object MediaStoreSaver {
                 MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             }
             val relPath = if (mediaType == MediaType.VIDEO) {
-                "${Environment.DIRECTORY_MOVIES}/TubeSave"
+                "${Environment.DIRECTORY_MOVIES}/TubeSave/Video"
             } else {
-                "${Environment.DIRECTORY_MUSIC}/TubeSave"
+                "${Environment.DIRECTORY_MUSIC}/TubeSave/MP3"
             }
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -327,7 +327,8 @@ object MediaStoreSaver {
                     Environment.DIRECTORY_MUSIC
                 }
             )
-            val targetDir = File(baseDir, "TubeSave").apply { mkdirs() }
+            val subFolder = if (mediaType == MediaType.VIDEO) "TubeSave/Video" else "TubeSave/MP3"
+            val targetDir = File(baseDir, subFolder).apply { mkdirs() }
             var targetFile = File(targetDir, fileName)
             if (targetFile.exists()) {
                 val baseName = YouTubeUrlParser.sanitizeFileName(displayTitle)
