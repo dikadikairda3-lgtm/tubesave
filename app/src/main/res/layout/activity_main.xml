@@ -129,11 +129,27 @@
         </ScrollView>
 
         <!-- TAB 2: RIWAYAT -->
-        <LinearLayout android:id="@+id/layoutHistory" android:layout_height="match_parent" android:layout_width="match_parent" android:orientation="vertical" android:padding="16dp" android:visibility="gone">
+        <LinearLayout
+            android:id="@+id/layoutHistory"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:visibility="gone">
 
-            <LinearLayout android:gravity="center_vertical" android:layout_height="wrap_content" android:layout_width="match_parent" android:orientation="horizontal">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-                <TextView android:layout_height="wrap_content" android:layout_weight="1" android:layout_width="0dp" android:text="Riwayat" android:textSize="26sp" android:textStyle="bold"/>
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Riwayat"
+                    android:textSize="26sp"
+                    android:textStyle="bold" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnClearHistory"
@@ -144,9 +160,44 @@
                     android:textSize="12sp" />
             </LinearLayout>
 
-            <TextView android:layout_height="wrap_content" android:layout_marginBottom="12dp" android:layout_width="wrap_content" android:text="Ketuk item untuk memutar media" android:textColor="?attr/colorOnSurfaceVariant" android:textSize="12sp"/>
+            <com.google.android.material.button.MaterialButtonToggleGroup
+                android:id="@+id/toggleHistoryFilter"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                app:selectionRequired="true"
+                app:singleSelection="true">
 
-            <FrameLayout android:layout_height="0dp" android:layout_weight="1" android:layout_width="match_parent">
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnFilterVideo"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Video" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnFilterAudio"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="MP3 / Audio" />
+            </com.google.android.material.button.MaterialButtonToggleGroup>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:layout_marginBottom="10dp"
+                android:text="Ketuk item untuk memutar media"
+                android:textColor="?attr/colorOnSurfaceVariant"
+                android:textSize="12sp" />
+
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1">
 
                 <androidx.recyclerview.widget.RecyclerView
                     android:id="@+id/rvHistory"
@@ -155,7 +206,15 @@
                     android:clipToPadding="false"
                     android:paddingBottom="8dp" />
 
-                <TextView android:gravity="center" android:id="@+id/tvHistoryEmpty" android:layout_gravity="center" android:layout_height="wrap_content" android:layout_width="match_parent" android:text="Belum ada riwayat unduhan" android:textColor="?attr/colorOnSurfaceVariant" android:textSize="14sp"/>
+                <TextView
+                    android:id="@+id/tvHistoryEmpty"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:gravity="center"
+                    android:text="Belum ada riwayat unduhan"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:textSize="14sp" />
             </FrameLayout>
         </LinearLayout>
 
