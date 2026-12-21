@@ -8,11 +8,16 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
+import androidx.appcompat.app.AppCompatDelegate
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 enum class MediaType {
     VIDEO,
@@ -31,6 +36,25 @@ data class DownloadOption(
     val label: String,
     val mediaType: MediaType,
     val formatArgs: List<String>
+)
+
+data class SavedMedia(
+    val uri: Uri,
+    val mimeType: String,
+    val folderLabel: String
+)
+
+data class HistoryItem(
+    val id: String,
+    val title: String,
+    val channel: String,
+    val qualityLabel: String,
+    val folderLabel: String,
+    val uriString: String,
+    val mimeType: String,
+    val thumbnailUrl: String?,
+    val mediaType: String,
+    val timestamp: Long
 )
 
 object YouTubeUrlParser {
@@ -108,7 +132,7 @@ object MediaStoreSaver {
         sourceFile: File,
         displayTitle: String,
         mediaType: MediaType
-    ): Uri {
+    ): SavedMedia {
         val ext = sourceFile.extension.lowercase().ifBlank {
             if (mediaType == MediaType.VIDEO) "mp4" else "m4a"
         }
@@ -121,6 +145,11 @@ object MediaStoreSaver {
             "opus", "ogg" -> "audio/ogg"
             else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
                 ?: if (mediaType == MediaType.VIDEO) "video/mp4" else "audio/mpeg"
+        }
+        val folderLabel = if (mediaType == MediaType.VIDEO) {
+            "Movies/TubeSave"
+        } else {
+            "Music/TubeSave"
         }
         val fileName = "${YouTubeUrlParser.sanitizeFileName(displayTitle)}.$ext"
 
@@ -153,7 +182,7 @@ object MediaStoreSaver {
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
-                uri
+                SavedMedia(uri, mimeType, folderLabel)
             } catch (e: Exception) {
                 resolver.delete(uri, null, null)
                 throw e
@@ -173,13 +202,131 @@ object MediaStoreSaver {
                 targetFile = File(targetDir, "${baseName}_${System.currentTimeMillis()}.$ext")
             }
             sourceFile.copyTo(targetFile, overwrite = false)
+
+            var scannedUri: Uri? = null
+            val latch = CountDownLatch(1)
             MediaScannerConnection.scanFile(
                 context,
                 arrayOf(targetFile.absolutePath),
-                arrayOf(mimeType),
-                null
-            )
-            Uri.fromFile(targetFile)
+                arrayOf(mimeType)
+            ) { _, uri ->
+                scannedUri = uri
+                latch.countDown()
+            }
+            latch.await(5, TimeUnit.SECONDS)
+            SavedMedia(scannedUri ?: Uri.fromFile(targetFile), mimeType, folderLabel)
         }
+    }
+}
+
+object HistoryStore {
+    private const val PREF_NAME = "tubesave_history"
+    private const val KEY_ITEMS = "items"
+    private const val MAX_ITEMS = 200
+    private val lock = Any()
+
+    fun load(context: Context): List<HistoryItem> = synchronized(lock) {
+        val prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_ITEMS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        HistoryItem(
+                            id = obj.optString("id"),
+                            title = obj.optString("title"),
+                            channel = obj.optString("channel"),
+                            qualityLabel = obj.optString("qualityLabel"),
+                            folderLabel = obj.optString("folderLabel"),
+                            uriString = obj.optString("uriString"),
+                            mimeType = obj.optString("mimeType"),
+                            thumbnailUrl = obj.optString("thumbnailUrl", "").takeIf { it.isNotBlank() },
+                            mediaType = obj.optString("mediaType"),
+                            timestamp = obj.optLong("timestamp")
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun add(context: Context, item: HistoryItem) = synchronized(lock) {
+        val updated = (listOf(item) + load(context)).take(MAX_ITEMS)
+        saveInternal(context, updated)
+    }
+
+    fun delete(context: Context, id: String) = synchronized(lock) {
+        val updated = load(context).filterNot { it.id == id }
+        saveInternal(context, updated)
+    }
+
+    fun clear(context: Context) = synchronized(lock) {
+        saveInternal(context, emptyList())
+    }
+
+    private fun saveInternal(context: Context, items: List<HistoryItem>) {
+        val arr = JSONArray()
+        items.forEach { item ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("title", item.title)
+                    put("channel", item.channel)
+                    put("qualityLabel", item.qualityLabel)
+                    put("folderLabel", item.folderLabel)
+                    put("uriString", item.uriString)
+                    put("mimeType", item.mimeType)
+                    put("thumbnailUrl", item.thumbnailUrl ?: "")
+                    put("mediaType", item.mediaType)
+                    put("timestamp", item.timestamp)
+                }
+            )
+        }
+        context.applicationContext
+            .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ITEMS, arr.toString())
+            .apply()
+    }
+}
+
+object ThemeStore {
+    private const val PREF_NAME = "tubesave_settings"
+    private const val KEY_THEME = "theme_mode"
+
+    const val MODE_SYSTEM = 0
+    const val MODE_LIGHT = 1
+    const val MODE_DARK = 2
+
+    fun getMode(context: Context): Int {
+        return context.applicationContext
+            .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_THEME, MODE_SYSTEM)
+    }
+
+    fun setMode(context: Context, mode: Int) {
+        context.applicationContext
+            .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_THEME, mode)
+            .apply()
+        applyMode(mode)
+    }
+
+    fun apply(context: Context) {
+        applyMode(getMode(context))
+    }
+
+    private fun applyMode(mode: Int) {
+        val nightMode = when (mode) {
+            MODE_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
+            MODE_DARK -> AppCompatDelegate.MODE_NIGHT_YES
+            else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        }
+        AppCompatDelegate.setDefaultNightMode(nightMode)
     }
 }
