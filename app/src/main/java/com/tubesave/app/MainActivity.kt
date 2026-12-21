@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -29,6 +30,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private var currentMeta: VideoMeta? = null
+    private var activeExtractorArgs: String? = null
     private var isDownloading = false
     private var activeTaskId: String? = null
     @Volatile
@@ -36,6 +38,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingDownload: Pair<VideoMeta, DownloadOption>? = null
 
     private val speedRegex = Regex("""at\s+([^\s]+/s)""")
+    private val cookiesFile: File by lazy { File(filesDir, "cookies.txt") }
 
     private val storagePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -49,11 +52,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val cookiesPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            importCookies(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        updateCookiesUi()
         initEngine()
         setupListeners()
         handleShareIntent(intent)
@@ -68,17 +80,104 @@ class MainActivity : AppCompatActivity() {
     private fun initEngine() {
         lifecycleScope.launch {
             try {
-                withContext(Dispatchers.IO) {
+                val ver = withContext(Dispatchers.IO) {
                     EngineManager.ensureInit(applicationContext)
+                    YoutubeDL.getInstance().version(applicationContext)
                 }
-                binding.tvEngineStatus.text = "Engine yt-dlp & ffmpeg siap"
+                binding.tvEngineStatus.text = "Engine siap • yt-dlp ${ver ?: "-"}"
             } catch (e: Exception) {
-                binding.tvEngineStatus.text = "Gagal menyiapkan engine: ${e.message}"
+                showError("Gagal menyiapkan engine:\n${e.message}")
+                binding.tvEngineStatus.text = "Gagal menyiapkan engine"
             }
         }
     }
 
+    private fun updateYoutubeDl() {
+        if (isDownloading) {
+            toast("Tunggu unduhan aktif selesai dulu")
+            return
+        }
+        hideError()
+        binding.progressFetch.visibility = View.VISIBLE
+        binding.btnUpdateYtdlp.isEnabled = false
+        binding.tvEngineStatus.text = "Mengupdate yt-dlp..."
+
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    EngineManager.ensureInit(applicationContext)
+                    val status = YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+                    val ver = YoutubeDL.getInstance().version(applicationContext)
+                    status?.name to ver
+                }
+                val (statusName, ver) = result
+                val label = when (statusName) {
+                    "DONE" -> "yt-dlp berhasil diupdate"
+                    "ALREADY_UP_TO_DATE" -> "yt-dlp sudah versi terbaru"
+                    else -> "Status update: ${statusName ?: "OK"}"
+                }
+                binding.tvEngineStatus.text = "$label • ${ver ?: "-"}"
+                toast(label)
+            } catch (e: Exception) {
+                binding.tvEngineStatus.text = "Update yt-dlp gagal"
+                showError("Update yt-dlp gagal:\n${e.message}")
+            } finally {
+                binding.progressFetch.visibility = View.GONE
+                binding.btnUpdateYtdlp.isEnabled = true
+            }
+        }
+    }
+
+    private fun importCookies(uri: Uri) {
+        lifecycleScope.launch {
+            try {
+                val size = withContext(Dispatchers.IO) {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        cookiesFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    } ?: throw IllegalStateException("File tidak bisa dibaca")
+                    cookiesFile.length()
+                }
+                if (size <= 0L) {
+                    cookiesFile.delete()
+                    toast("File cookies kosong")
+                } else {
+                    toast("Cookies berhasil diimpor")
+                }
+                updateCookiesUi()
+            } catch (e: Exception) {
+                showError("Gagal impor cookies:\n${e.message}")
+            }
+        }
+    }
+
+    private fun updateCookiesUi() {
+        val active = cookiesFile.exists() && cookiesFile.length() > 0L
+        if (active) {
+            binding.tvCookiesStatus.text = "Cookies: aktif (${cookiesFile.length()} byte)"
+            binding.btnClearCookies.visibility = View.VISIBLE
+        } else {
+            binding.tvCookiesStatus.text = "Cookies: belum dipasang (opsional)"
+            binding.btnClearCookies.visibility = View.GONE
+        }
+    }
+
     private fun setupListeners() {
+        binding.btnUpdateYtdlp.setOnClickListener {
+            updateYoutubeDl()
+        }
+
+        binding.btnImportCookies.setOnClickListener {
+            cookiesPickerLauncher.launch(arrayOf("*/*"))
+        }
+
+        binding.btnClearCookies.setOnClickListener {
+            cookiesFile.delete()
+            updateCookiesUi()
+            toast("Cookies dihapus")
+        }
+
         binding.btnPaste.setOnClickListener {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clipText = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
@@ -133,28 +232,61 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun YoutubeDLRequest.applyCommonOptions(extractorArgs: String? = null) {
+        addOption("--no-playlist")
+        if (cookiesFile.exists() && cookiesFile.length() > 0L) {
+            addOption("--cookies", cookiesFile.absolutePath)
+        }
+        if (!extractorArgs.isNullOrBlank()) {
+            addOption("--extractor-args", extractorArgs)
+        }
+    }
+
     private fun fetchMetadata(url: String) {
+        hideError()
+        activeExtractorArgs = null
         binding.progressFetch.visibility = View.VISIBLE
         binding.cardPreview.visibility = View.GONE
         binding.btnFetch.isEnabled = false
 
         lifecycleScope.launch {
             try {
-                val meta = withContext(Dispatchers.IO) {
+                val (meta, usedArgs) = withContext(Dispatchers.IO) {
                     EngineManager.ensureInit(applicationContext)
-                    val request = YoutubeDLRequest(url).apply {
-                        addOption("--no-playlist")
+                    val fallbackArgs = "youtube:player_client=tv,web_safari,mweb"
+                    var chosenArgs: String? = null
+
+                    val info = try {
+                        val req = YoutubeDLRequest(url).apply {
+                            applyCommonOptions(null)
+                        }
+                        YoutubeDL.getInstance().getInfo(req)
+                    } catch (firstError: Exception) {
+                        val msg = firstError.message.orEmpty()
+                        if (msg.contains("Precondition check failed", ignoreCase = true) ||
+                            msg.contains("Sign in to confirm", ignoreCase = true) ||
+                            msg.contains("Requested format", ignoreCase = true)
+                        ) {
+                            chosenArgs = fallbackArgs
+                            val fallbackReq = YoutubeDLRequest(url).apply {
+                                applyCommonOptions(fallbackArgs)
+                            }
+                            YoutubeDL.getInstance().getInfo(fallbackReq)
+                        } else {
+                            throw firstError
+                        }
                     }
-                    val info = YoutubeDL.getInstance().getInfo(request)
+
                     VideoMeta(
                         url = url,
                         title = info.title.orEmpty().ifBlank { "Tanpa Judul" },
                         channel = info.uploader.orEmpty().ifBlank { "Channel tidak diketahui" },
                         durationSec = info.duration.toLong(),
                         thumbnailUrl = info.thumbnail
-                    )
+                    ) to chosenArgs
                 }
                 currentMeta = meta
+                activeExtractorArgs = usedArgs
                 binding.tvVideoTitle.text = meta.title
                 binding.tvChannel.text = meta.channel
                 binding.tvDuration.text = YouTubeUrlParser.formatDuration(meta.durationSec)
@@ -162,9 +294,8 @@ class MainActivity : AppCompatActivity() {
                     crossfade(true)
                 }
                 binding.cardPreview.visibility = View.VISIBLE
-                binding.tvEngineStatus.text = "Engine yt-dlp & ffmpeg siap"
             } catch (e: Exception) {
-                toast("Gagal membaca metadata: ${e.message}")
+                showError("Gagal membaca metadata:\n${e.message}")
             } finally {
                 binding.progressFetch.visibility = View.GONE
                 binding.btnFetch.isEnabled = true
@@ -253,7 +384,9 @@ class MainActivity : AppCompatActivity() {
     private fun startDownload(meta: VideoMeta, option: DownloadOption) {
         val taskId = UUID.randomUUID().toString()
         val tempDir = File(cacheDir, "ts_dl/$taskId").apply { mkdirs() }
+        val extractorArgs = activeExtractorArgs
 
+        hideError()
         isDownloading = true
         cancelRequested = false
         activeTaskId = taskId
@@ -271,7 +404,7 @@ class MainActivity : AppCompatActivity() {
                     EngineManager.ensureInit(applicationContext)
 
                     val request = YoutubeDLRequest(meta.url).apply {
-                        addOption("--no-playlist")
+                        applyCommonOptions(extractorArgs)
                         addOption("--no-mtime")
                         addOption("--newline")
                         addOption("-o", "${tempDir.absolutePath}/output.%(ext)s")
@@ -332,8 +465,8 @@ class MainActivity : AppCompatActivity() {
                 if (cancelRequested || e.javaClass.simpleName.contains("Canceled", ignoreCase = true)) {
                     binding.tvDownloadStatus.text = "Unduhan dibatalkan"
                 } else {
-                    binding.tvDownloadStatus.text = "Gagal: ${e.message}"
-                    toast("Unduhan gagal")
+                    binding.tvDownloadStatus.text = "Unduhan gagal"
+                    showError("Unduhan gagal:\n${e.message}")
                 }
                 binding.btnCancelDownload.isEnabled = false
             } finally {
@@ -355,6 +488,15 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
         }.start()
+    }
+
+    private fun showError(text: String) {
+        binding.tvError.text = text
+        binding.cardError.visibility = View.VISIBLE
+    }
+
+    private fun hideError() {
+        binding.cardError.visibility = View.GONE
     }
 
     private fun toast(message: String) {
