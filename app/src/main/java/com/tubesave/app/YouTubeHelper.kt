@@ -44,6 +44,13 @@ data class SavedMedia(
     val folderLabel: String
 )
 
+data class UpdateResult(
+    val statusName: String,
+    val version: String,
+    val channelName: String,
+    val didUpdate: Boolean
+)
+
 data class HistoryItem(
     val id: String,
     val title: String,
@@ -109,19 +116,144 @@ object YouTubeUrlParser {
 }
 
 object EngineManager {
-    private val mutex = Mutex()
+    private const val PREF_NAME = "tubesave_settings"
+    private const val KEY_LAST_UPDATE_MS = "ytdlp_last_update_ms"
+    private const val KEY_LAST_APP_VERSION = "ytdlp_last_app_version"
+    private const val KEY_LAST_FAIL_RETRY_MS = "ytdlp_last_fail_retry_ms"
+
+    private const val AUTO_UPDATE_INTERVAL_MS = 24L * 60L * 60L * 1000L
+    private const val FAIL_UPDATE_COOLDOWN_MS = 10L * 60L * 1000L
+
+    private val initMutex = Mutex()
+    private val updateMutex = Mutex()
 
     @Volatile
     private var initialized = false
 
+    @Volatile
+    var isUpdating: Boolean = false
+        private set
+
     suspend fun ensureInit(context: Context) {
         if (initialized) return
-        mutex.withLock {
+        initMutex.withLock {
             if (initialized) return
             val appCtx = context.applicationContext
             YoutubeDL.getInstance().init(appCtx)
             FFmpeg.getInstance().init(appCtx)
             initialized = true
+        }
+    }
+
+    suspend fun awaitUpdateIfRunning() {
+        if (!updateMutex.isLocked) return
+        updateMutex.withLock {
+            // Tunggu sampai proses update selesai
+        }
+    }
+
+    fun needsAutoUpdate(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val lastMs = prefs.getLong(KEY_LAST_UPDATE_MS, 0L)
+        val lastAppVer = prefs.getLong(KEY_LAST_APP_VERSION, -1L)
+        val currentAppVer = getAppVersionCode(appCtx)
+        val currentYtVer = runCatching { YoutubeDL.getInstance().version(appCtx) }.getOrNull()
+
+        return currentYtVer.isNullOrBlank() ||
+            lastMs <= 0L ||
+            lastAppVer != currentAppVer ||
+            (System.currentTimeMillis() - lastMs) >= AUTO_UPDATE_INTERVAL_MS
+    }
+
+    fun canRetryUpdateOnError(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val lastRetry = prefs.getLong(KEY_LAST_FAIL_RETRY_MS, 0L)
+        return (System.currentTimeMillis() - lastRetry) >= FAIL_UPDATE_COOLDOWN_MS
+    }
+
+    suspend fun autoUpdateIfNeeded(
+        context: Context,
+        ignoreSchedule: Boolean = false
+    ): UpdateResult? {
+        val appCtx = context.applicationContext
+        ensureInit(appCtx)
+
+        if (!ignoreSchedule && !needsAutoUpdate(appCtx)) {
+            return null
+        }
+        if (ignoreSchedule && !canRetryUpdateOnError(appCtx)) {
+            return null
+        }
+
+        return updateMutex.withLock {
+            if (!ignoreSchedule && !needsAutoUpdate(appCtx)) {
+                return@withLock null
+            }
+            if (ignoreSchedule) {
+                if (!canRetryUpdateOnError(appCtx)) {
+                    return@withLock null
+                }
+                appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(KEY_LAST_FAIL_RETRY_MS, System.currentTimeMillis())
+                    .apply()
+            }
+            runUpdateUnlocked(appCtx)
+        }
+    }
+
+    suspend fun forceUpdate(context: Context): UpdateResult {
+        val appCtx = context.applicationContext
+        ensureInit(appCtx)
+        return updateMutex.withLock {
+            runUpdateUnlocked(appCtx)
+        }
+    }
+
+    private fun runUpdateUnlocked(appCtx: Context): UpdateResult {
+        isUpdating = true
+        return try {
+            val (status, usedChannel) = try {
+                YoutubeDL.getInstance().updateYoutubeDL(
+                    appCtx,
+                    YoutubeDL.UpdateChannel.NIGHTLY
+                ) to "nightly"
+            } catch (_: Exception) {
+                YoutubeDL.getInstance().updateYoutubeDL(
+                    appCtx,
+                    YoutubeDL.UpdateChannel.STABLE
+                ) to "stable"
+            }
+            val ver = YoutubeDL.getInstance().version(appCtx) ?: "-"
+            val statusName = status?.name ?: "OK"
+            appCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(KEY_LAST_UPDATE_MS, System.currentTimeMillis())
+                .putLong(KEY_LAST_APP_VERSION, getAppVersionCode(appCtx))
+                .apply()
+            UpdateResult(
+                statusName = statusName,
+                version = ver,
+                channelName = usedChannel,
+                didUpdate = statusName == "DONE"
+            )
+        } finally {
+            isUpdating = false
+        }
+    }
+
+    private fun getAppVersionCode(context: Context): Long {
+        return try {
+            val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pkgInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.versionCode.toLong()
+            }
+        } catch (_: Exception) {
+            0L
         }
     }
 }
