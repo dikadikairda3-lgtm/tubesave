@@ -1,6 +1,7 @@
 package com.tubesave.app
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -9,11 +10,15 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.method.ScrollingMovementMethod
 import android.view.View
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.LinearLayoutManager
 import coil.load
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.color.MaterialColors
@@ -25,23 +30,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
+    private lateinit var historyAdapter: HistoryAdapter
+
     private var currentMeta: VideoMeta? = null
     private var activeExtractorArgs: String? = null
     private var activeClientLabel: String = "default"
     private var ytDlpVersion: String = "-"
-    private var isDownloading = false
-    private var activeTaskId: String? = null
-    @Volatile
-    private var cancelRequested = false
     private var pendingDownload: Pair<VideoMeta, DownloadOption>? = null
     private var lastMessageText: String = ""
+    private var lastHandledEventId: Long = 0L
+    private var askedNotifPermission = false
+    private var selectedTabId: Int = R.id.nav_download
 
-    private val speedRegex = Regex("""at\s+([^\s]+/s)""")
     private val cookiesFile: File by lazy { File(filesDir, "cookies.txt") }
 
     private val storagePermissionLauncher = registerForActivityResult(
@@ -50,9 +54,19 @@ class MainActivity : AppCompatActivity() {
         val pending = pendingDownload
         pendingDownload = null
         if (granted && pending != null) {
-            startDownload(pending.first, pending.second)
+            dispatchDownload(pending.first, pending.second)
         } else if (!granted) {
             showError("Izin penyimpanan diperlukan di Android 9 ke bawah")
+        }
+    }
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        val pending = pendingDownload
+        pendingDownload = null
+        if (pending != null) {
+            dispatchDownload(pending.first, pending.second)
         }
     }
 
@@ -65,14 +79,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        ThemeStore.apply(this)
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        if (savedInstanceState != null) {
+            lastHandledEventId = savedInstanceState.getLong(KEY_LAST_EVENT, 0L)
+            selectedTabId = savedInstanceState.getInt(KEY_SELECTED_TAB, R.id.nav_download)
+            askedNotifPermission = savedInstanceState.getBoolean(KEY_ASKED_NOTIF, false)
+        }
+
+        binding.tvError.movementMethod = ScrollingMovementMethod()
+
+        setupHistory()
+        setupBottomNav()
+        setupThemeToggle()
         updateCookiesUi()
         initEngine()
         setupListeners()
-        handleShareIntent(intent)
+        observeDownloadState()
+
+        if (savedInstanceState == null) {
+            handleShareIntent(intent)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong(KEY_LAST_EVENT, lastHandledEventId)
+        outState.putInt(KEY_SELECTED_TAB, selectedTabId)
+        outState.putBoolean(KEY_ASKED_NOTIF, askedNotifPermission)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -83,6 +120,83 @@ class MainActivity : AppCompatActivity() {
 
     private fun hasCookies(): Boolean = cookiesFile.exists() && cookiesFile.length() > 0L
 
+    private fun setupHistory() {
+        historyAdapter = HistoryAdapter(
+            onItemClick = { item -> playHistoryItem(item) },
+            onDeleteClick = { item ->
+                HistoryStore.delete(this, item.id)
+                refreshHistory()
+                showInfo("Item dihapus dari riwayat")
+            }
+        )
+        binding.rvHistory.layoutManager = LinearLayoutManager(this)
+        binding.rvHistory.adapter = historyAdapter
+        refreshHistory()
+    }
+
+    private fun refreshHistory() {
+        val items = HistoryStore.load(this)
+        historyAdapter.submitList(items)
+        binding.tvHistoryEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+        binding.btnClearHistory.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun playHistoryItem(item: HistoryItem) {
+        val uri = Uri.parse(item.uriString)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, item.mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(viewIntent)
+        } catch (_: ActivityNotFoundException) {
+            showError("Tidak ada aplikasi pemutar untuk membuka file ini")
+        } catch (e: Exception) {
+            showError("File mungkin sudah dipindah atau dihapus:\n${e.message}")
+        }
+    }
+
+    private fun setupBottomNav() {
+        binding.bottomNav.selectedItemId = selectedTabId
+        showTab(selectedTabId)
+        binding.bottomNav.setOnItemSelectedListener { item ->
+            selectedTabId = item.itemId
+            showTab(item.itemId)
+            if (item.itemId == R.id.nav_history) {
+                refreshHistory()
+            }
+            true
+        }
+    }
+
+    private fun showTab(tabId: Int) {
+        binding.scrollDownload.visibility = if (tabId == R.id.nav_download) View.VISIBLE else View.GONE
+        binding.layoutHistory.visibility = if (tabId == R.id.nav_history) View.VISIBLE else View.GONE
+        binding.scrollSettings.visibility = if (tabId == R.id.nav_settings) View.VISIBLE else View.GONE
+    }
+
+    private fun setupThemeToggle() {
+        val currentMode = ThemeStore.getMode(this)
+        val checkedId = when (currentMode) {
+            ThemeStore.MODE_LIGHT -> R.id.btnThemeLight
+            ThemeStore.MODE_DARK -> R.id.btnThemeDark
+            else -> R.id.btnThemeSystem
+        }
+        binding.toggleTheme.check(checkedId)
+
+        binding.toggleTheme.addOnButtonCheckedListener { _, buttonId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val targetMode = when (buttonId) {
+                R.id.btnThemeLight -> ThemeStore.MODE_LIGHT
+                R.id.btnThemeDark -> ThemeStore.MODE_DARK
+                else -> ThemeStore.MODE_SYSTEM
+            }
+            if (targetMode != ThemeStore.getMode(this)) {
+                ThemeStore.setMode(this, targetMode)
+            }
+        }
+    }
+
     private fun initEngine() {
         lifecycleScope.launch {
             try {
@@ -92,6 +206,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 ytDlpVersion = ver ?: "-"
                 binding.tvEngineStatus.text = "Engine siap • yt-dlp $ytDlpVersion"
+                binding.tvSettingsVersion.text = "Versi aktif: $ytDlpVersion"
             } catch (e: Exception) {
                 showError("Gagal menyiapkan engine:\n${e.message}")
                 binding.tvEngineStatus.text = "Gagal menyiapkan engine"
@@ -100,14 +215,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateYoutubeDl() {
-        if (isDownloading) {
+        if (DownloadService.state.value is DownloadState.Running) {
             showError("Tunggu unduhan aktif selesai dulu")
             return
         }
         hideError()
-        binding.progressFetch.visibility = View.VISIBLE
+        binding.progressUpdate.visibility = View.VISIBLE
         binding.btnUpdateYtdlp.isEnabled = false
-        binding.tvEngineStatus.text = "Mengupdate yt-dlp (nightly)..."
+        binding.tvSettingsVersion.text = "Mengupdate yt-dlp (nightly)..."
 
         lifecycleScope.launch {
             try {
@@ -134,12 +249,13 @@ class MainActivity : AppCompatActivity() {
                     else -> "Status update ($channelName): ${statusName ?: "OK"}"
                 }
                 binding.tvEngineStatus.text = "Engine siap • yt-dlp $ytDlpVersion"
+                binding.tvSettingsVersion.text = "Versi aktif: $ytDlpVersion"
                 showInfo("$label\nVersi aktif: $ytDlpVersion")
             } catch (e: Exception) {
-                binding.tvEngineStatus.text = "Update gagal • yt-dlp $ytDlpVersion"
+                binding.tvSettingsVersion.text = "Versi aktif: $ytDlpVersion (update gagal)"
                 showError("Update yt-dlp gagal (versi saat ini: $ytDlpVersion):\n${e.message}")
             } finally {
-                binding.progressFetch.visibility = View.GONE
+                binding.progressUpdate.visibility = View.GONE
                 binding.btnUpdateYtdlp.isEnabled = true
             }
         }
@@ -174,7 +290,7 @@ class MainActivity : AppCompatActivity() {
             binding.tvCookiesStatus.text = "Cookies: aktif (${cookiesFile.length()} byte)"
             binding.btnClearCookies.visibility = View.VISIBLE
         } else {
-            binding.tvCookiesStatus.text = "Cookies: belum dipasang (opsional)"
+            binding.tvCookiesStatus.text = "Cookies: belum dipasang"
             binding.btnClearCookies.visibility = View.GONE
         }
     }
@@ -192,6 +308,12 @@ class MainActivity : AppCompatActivity() {
             cookiesFile.delete()
             updateCookiesUi()
             showInfo("Cookies dihapus")
+        }
+
+        binding.btnClearHistory.setOnClickListener {
+            HistoryStore.clear(this)
+            refreshHistory()
+            showInfo("Semua riwayat dihapus")
         }
 
         binding.btnPaste.setOnClickListener {
@@ -223,7 +345,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnChooseQuality.setOnClickListener {
-            if (isDownloading) {
+            if (DownloadService.state.value is DownloadState.Running) {
                 showError("Tunggu unduhan aktif selesai atau batalkan dulu")
                 return@setOnClickListener
             }
@@ -232,7 +354,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCancelDownload.setOnClickListener {
-            cancelDownload()
+            binding.btnCancelDownload.isEnabled = false
+            binding.tvDownloadStatus.text = "Membatalkan..."
+            DownloadService.cancel(this)
         }
 
         binding.btnCopyError.setOnClickListener {
@@ -248,11 +372,71 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun observeDownloadState() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                DownloadService.state.collect { st ->
+                    when (st) {
+                        is DownloadState.Idle -> {
+                            binding.cardDownload.visibility = View.GONE
+                        }
+                        is DownloadState.Running -> {
+                            binding.cardDownload.visibility = View.VISIBLE
+                            binding.btnCancelDownload.isEnabled = true
+                            binding.tvDownloadTitle.text = "${st.label} • ${st.title}"
+                            binding.progressDownload.isIndeterminate = st.indeterminate
+                            if (!st.indeterminate) {
+                                binding.progressDownload.progress = st.progress
+                            }
+                            binding.tvDownloadStatus.text = st.statusText
+                        }
+                        is DownloadState.Completed -> {
+                            binding.cardDownload.visibility = View.VISIBLE
+                            binding.btnCancelDownload.isEnabled = false
+                            binding.tvDownloadTitle.text = "${st.label} • ${st.title}"
+                            binding.progressDownload.isIndeterminate = false
+                            binding.progressDownload.progress = 100
+                            binding.tvDownloadStatus.text = "Selesai • Tersimpan di ${st.folderLabel}"
+                            refreshHistory()
+                            if (st.eventId != lastHandledEventId) {
+                                lastHandledEventId = st.eventId
+                                showInfo("Tersimpan di ${st.folderLabel}")
+                            }
+                        }
+                        is DownloadState.Cancelled -> {
+                            binding.cardDownload.visibility = View.VISIBLE
+                            binding.btnCancelDownload.isEnabled = false
+                            binding.tvDownloadTitle.text = "${st.label} • ${st.title}"
+                            binding.progressDownload.isIndeterminate = false
+                            binding.tvDownloadStatus.text = "Unduhan dibatalkan"
+                            if (st.eventId != lastHandledEventId) {
+                                lastHandledEventId = st.eventId
+                                showInfo("Unduhan dibatalkan")
+                            }
+                        }
+                        is DownloadState.Failed -> {
+                            binding.cardDownload.visibility = View.VISIBLE
+                            binding.btnCancelDownload.isEnabled = false
+                            binding.tvDownloadTitle.text = "${st.label} • ${st.title}"
+                            binding.progressDownload.isIndeterminate = false
+                            binding.tvDownloadStatus.text = "Unduhan gagal"
+                            if (st.eventId != lastHandledEventId) {
+                                lastHandledEventId = st.eventId
+                                showError(st.errorText)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun handleShareIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND || intent.type != "text/plain") return
         val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
         val extracted = YouTubeUrlParser.extract(sharedText)
         if (extracted != null && YouTubeUrlParser.isValidYouTubeUrl(extracted)) {
+            binding.bottomNav.selectedItemId = R.id.nav_download
             binding.etUrl.setText(extracted)
             fetchMetadata(extracted)
         } else if (!sharedText.isNullOrBlank()) {
@@ -351,6 +535,7 @@ class MainActivity : AppCompatActivity() {
                 activeExtractorArgs = usedArgs
                 activeClientLabel = usedLabel
                 binding.tvEngineStatus.text = "Engine siap • yt-dlp $ytDlpVersion • $activeClientLabel"
+                binding.tvSettingsVersion.text = "Versi aktif: $ytDlpVersion"
                 binding.tvVideoTitle.text = meta.title
                 binding.tvChannel.text = meta.channel
                 binding.tvDuration.text = YouTubeUrlParser.formatDuration(meta.durationSec)
@@ -442,118 +627,29 @@ class MainActivity : AppCompatActivity() {
                 storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 return
             }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val notifGranted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!notifGranted && !askedNotifPermission) {
+                askedNotifPermission = true
+                pendingDownload = meta to option
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
         }
-        startDownload(meta, option)
+        dispatchDownload(meta, option)
     }
 
-    private fun startDownload(meta: VideoMeta, option: DownloadOption) {
-        val taskId = UUID.randomUUID().toString()
-        val tempDir = File(cacheDir, "ts_dl/$taskId").apply { mkdirs() }
-        val extractorArgs = activeExtractorArgs
-
+    private fun dispatchDownload(meta: VideoMeta, option: DownloadOption) {
         hideError()
-        isDownloading = true
-        cancelRequested = false
-        activeTaskId = taskId
-
-        binding.cardDownload.visibility = View.VISIBLE
-        binding.btnCancelDownload.isEnabled = true
-        binding.tvDownloadTitle.text = "${option.label} • ${meta.title}"
-        binding.progressDownload.isIndeterminate = false
-        binding.progressDownload.progress = 0
-        binding.tvDownloadStatus.text = "Memulai unduhan..."
-
-        lifecycleScope.launch {
-            try {
-                val savedFolder = withContext(Dispatchers.IO) {
-                    EngineManager.ensureInit(applicationContext)
-
-                    val request = YoutubeDLRequest(meta.url).apply {
-                        applyCommonOptions(extractorArgs)
-                        addOption("--no-mtime")
-                        addOption("--newline")
-                        addOption("-o", "${tempDir.absolutePath}/output.%(ext)s")
-                        option.formatArgs.forEach { addOption(it) }
-                    }
-
-                    YoutubeDL.getInstance().execute(
-                        request = request,
-                        processId = taskId,
-                        callback = { progress, _, line ->
-                            runOnUiThread {
-                                if (cancelRequested) return@runOnUiThread
-                                when {
-                                    line.contains("[ExtractAudio]") ||
-                                        line.contains("[Merger]") ||
-                                        line.contains("[Fixup") -> {
-                                        binding.progressDownload.isIndeterminate = true
-                                        binding.tvDownloadStatus.text = "Memproses file dengan ffmpeg..."
-                                    }
-                                    progress >= 0f -> {
-                                        binding.progressDownload.isIndeterminate = false
-                                        val pct = progress.toInt().coerceIn(0, 100)
-                                        binding.progressDownload.progress = pct
-                                        val speed = speedRegex.find(line)?.groupValues?.get(1)
-                                        binding.tvDownloadStatus.text = if (speed != null) {
-                                            "$pct% • $speed"
-                                        } else {
-                                            "$pct%"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    )
-
-                    val outputFile = tempDir.listFiles()
-                        ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
-                        ?.maxByOrNull { it.length() }
-                        ?: throw IllegalStateException("File hasil unduhan tidak ditemukan")
-
-                    MediaStoreSaver.save(
-                        context = applicationContext,
-                        sourceFile = outputFile,
-                        displayTitle = meta.title,
-                        mediaType = option.mediaType
-                    )
-
-                    if (option.mediaType == MediaType.VIDEO) "Movies/TubeSave" else "Music/TubeSave"
-                }
-
-                binding.progressDownload.isIndeterminate = false
-                binding.progressDownload.progress = 100
-                binding.tvDownloadStatus.text = "Selesai • Tersimpan di $savedFolder"
-                binding.btnCancelDownload.isEnabled = false
-                showInfo("Tersimpan di $savedFolder")
-            } catch (e: Exception) {
-                binding.progressDownload.isIndeterminate = false
-                if (cancelRequested || e.javaClass.simpleName.contains("Canceled", ignoreCase = true)) {
-                    binding.tvDownloadStatus.text = "Unduhan dibatalkan"
-                    showInfo("Unduhan dibatalkan")
-                } else {
-                    binding.tvDownloadStatus.text = "Unduhan gagal"
-                    showError("Unduhan gagal (yt-dlp: $ytDlpVersion | client: $activeClientLabel):\n${e.message}")
-                }
-                binding.btnCancelDownload.isEnabled = false
-            } finally {
-                tempDir.deleteRecursively()
-                isDownloading = false
-                activeTaskId = null
-            }
-        }
-    }
-
-    private fun cancelDownload() {
-        val id = activeTaskId ?: return
-        cancelRequested = true
-        binding.btnCancelDownload.isEnabled = false
-        binding.tvDownloadStatus.text = "Membatalkan..."
-        Thread {
-            try {
-                YoutubeDL.getInstance().destroyProcessById(id)
-            } catch (_: Exception) {
-            }
-        }.start()
+        DownloadService.start(
+            context = applicationContext,
+            meta = meta,
+            option = option,
+            extractorArgs = activeExtractorArgs
+        )
     }
 
     private fun showError(text: String) {
@@ -593,5 +689,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun hideError() {
         binding.cardBottomError.visibility = View.GONE
+    }
+
+    companion object {
+        private const val KEY_LAST_EVENT = "key_last_event"
+        private const val KEY_SELECTED_TAB = "key_selected_tab"
+        private const val KEY_ASKED_NOTIF = "key_asked_notif"
     }
 }
