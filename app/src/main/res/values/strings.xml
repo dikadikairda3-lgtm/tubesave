@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TubeSave</string>
+    <string name="stage1_status">Kerangka Tahap 1 aktif (arm64-v8a)</string>
+</resources>
