@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -65,6 +67,7 @@ sealed class DownloadState {
 class DownloadService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val speedRegex = Regex("""at\s+([^\s]+/s)""")
 
     @Volatile
@@ -93,22 +96,37 @@ class DownloadService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannels()
+        runCatching { File(cacheDir, "ts_dl").deleteRecursively() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
-            stopSelf()
+            if (!isDownloading) stopSelf()
             return START_NOT_STICKY
         }
 
         when (intent.action) {
             ACTION_CANCEL -> {
                 cancelActiveDownload()
+                if (!isDownloading) {
+                    stopSelf()
+                }
             }
             ACTION_START -> {
                 val url = intent.getStringExtra(EXTRA_URL)
                 if (url.isNullOrBlank()) {
-                    if (!isDownloading) stopSelf()
+                    if (!isDownloading) {
+                        startForegroundSafely(
+                            buildProgressNotification(
+                                title = "TubeSave",
+                                text = "Tautan tidak valid",
+                                progress = 0,
+                                indeterminate = true
+                            )
+                        )
+                        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
                     return START_NOT_STICKY
                 }
                 if (isDownloading) {
@@ -197,7 +215,6 @@ class DownloadService : Service() {
             "This video has been removed",
             "Members-only content",
             "Join this channel to get access",
-            "Sign in to confirm",
             "No space left on device",
             "ENOSPC"
         )
@@ -381,7 +398,12 @@ class DownloadService : Service() {
                         }
 
                         val outputFile = tempDir.listFiles()
-                            ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                            ?.filter {
+                                it.isFile &&
+                                    it.length() > 0L &&
+                                    !it.name.endsWith(".part") &&
+                                    !it.name.endsWith(".ytdl")
+                            }
                             ?.maxByOrNull { it.length() }
                             ?: throw IllegalStateException("File hasil unduhan tidak ditemukan")
 
@@ -491,8 +513,12 @@ class DownloadService : Service() {
                 isDownloading = false
                 activeTaskId = null
                 activeDownloadJob = null
-                ServiceCompat.stopForeground(this@DownloadService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                mainHandler.post {
+                    if (!isDownloading) {
+                        ServiceCompat.stopForeground(this@DownloadService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
             }
         }
     }
@@ -628,6 +654,7 @@ class DownloadService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         cancelActiveDownload()
         releaseWakeLock()
         serviceScope.cancel()
@@ -664,6 +691,7 @@ class DownloadService : Service() {
             option: DownloadOption,
             extractorArgs: String?
         ) {
+            if (meta.url.isBlank()) return
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_URL, meta.url)
@@ -682,7 +710,7 @@ class DownloadService : Service() {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_CANCEL
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 }
