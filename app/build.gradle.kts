@@ -1,30 +1,16 @@
-plugins {
-    id("com.android.application")
-    id("org.jetbrains.kotlin.android")
-}
-
 android {
     namespace = "com.tubesave.app"
-    compileSdk = 34
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.tubesave.app"
-        minSdk = 24
-        targetSdk = 34
-        versionCode = 3
-        versionName = "1.2.0"
+        minSdk = 29
+        targetSdk = 37
+        versionCode = 4
+        versionName = "1.2.1"
 
         ndk {
-            abiFilters.add("arm64-v8a")
-        }
-    }
-
-    buildTypes {
-        release {
-            isMinifyEnabled = false
-        }
-        debug {
-            isMinifyEnabled = false
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -46,18 +32,4 @@ android {
             useLegacyPackaging = true
         }
     }
-}
-
-dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("com.google.android.material:material:1.12.0")
-    implementation("androidx.constraintlayout:constraintlayout:2.1.4")
-    implementation("androidx.recyclerview:recyclerview:1.3.2")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-    implementation("io.coil-kt:coil:2.6.0")
-
-    implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.2")
 }
