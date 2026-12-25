@@ -29,7 +29,24 @@ jobs:
         with:
           gradle-version: '8.13'
 
+      - name: Decode Signing Keystore
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ]; then
+            echo "::error::Secret KEYSTORE_BASE64 atau KEYSTORE_PASSWORD belum diisi di Repository secrets!"
+            exit 1
+          fi
+          printf '%s' "$KS_B64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/tubesave.jks"
+          test -s "$RUNNER_TEMP/tubesave.jks"
+
       - name: Build Debug APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/tubesave.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: tubesave
+          KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
