@@ -15,6 +15,8 @@ import android.view.View
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -85,6 +87,8 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        applySystemBarInsets()
+
         if (savedInstanceState != null) {
             lastHandledEventId = savedInstanceState.getLong(KEY_LAST_EVENT, 0L)
             selectedTabId = savedInstanceState.getInt(KEY_SELECTED_TAB, R.id.nav_download)
@@ -104,6 +108,28 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState == null) {
             handleShareIntent(intent)
         }
+    }
+
+    private fun applySystemBarInsets() {
+        val rootView = binding.root
+        val initialLeft = rootView.paddingLeft
+        val initialTop = rootView.paddingTop
+        val initialRight = rootView.paddingRight
+        val initialBottom = rootView.paddingBottom
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootView) { view, windowInsets ->
+            val bars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(
+                initialLeft + bars.left,
+                initialTop + bars.top,
+                initialRight + bars.right,
+                initialBottom
+            )
+            windowInsets
+        }
+        ViewCompat.requestApplyInsets(rootView)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
